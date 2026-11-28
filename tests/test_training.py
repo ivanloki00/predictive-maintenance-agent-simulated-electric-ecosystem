@@ -3,6 +3,7 @@ import uuid
 import tempfile
 from pathlib import Path
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from predictive_maintenance.simulator import (
@@ -76,6 +77,27 @@ def training_dataset():
 
 
 class SequentialTrainingTests(unittest.TestCase):
+    def test_rejects_runs_with_a_sampling_cadence_mismatch(self):
+        dataset = training_dataset()
+        run_id = dataset.telemetry[0]["run_id"]
+        telemetry = []
+        for sample in dataset.telemetry:
+            copied = dict(sample)
+            if copied["run_id"] == run_id and copied["sample_index"] == 10:
+                timestamp = datetime.fromisoformat(
+                    copied["timestamp"].replace("Z", "+00:00")
+                )
+                copied["timestamp"] = (
+                    timestamp + timedelta(milliseconds=500)
+                ).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            telemetry.append(copied)
+        irregular_dataset = replace(dataset, telemetry=tuple(telemetry))
+        with self.assertRaisesRegex(ValueError, "fixed sampling cadence"):
+            build_window_records(
+                irregular_dataset,
+                SequentialTrainingConfig(window_size_s=30, forecast_horizon_s=30),
+            )
+
     def test_builds_causal_windows_without_crossing_run_partitions(self):
         dataset = training_dataset()
         records = build_window_records(

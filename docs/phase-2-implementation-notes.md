@@ -149,11 +149,62 @@ reproduce gráficos comparativos y explica los límites del ajuste.
   restricciones sintéticas.
 - `artifact_sha256`: huella reproducible del archivo empaquetado.
 
-`PredictionService.predict(samples)` valida el horizonte temporal, los campos,
-los tipos y la ausencia del artefacto. Los valores `null` representan señales
-que no aplican al perfil; no se admite `NaN`, infinitos ni timestamps no UTC.
+`PredictionService` valida el artefacto al inicializarse y `predict(samples)`
+comprueba la ventana temporal, los campos y sus tipos. `null` se procesa
+causalmente con el último valor disponible en la ventana (o cero si aún no hay
+uno); `quality.missing_fields` conserva la distinción entre una señal ausente y una
+que no aplica al perfil en el registro original. No se admite `NaN`, infinitos
+ni timestamps no UTC.
 La interfaz devuelve un score, clase predicha, umbral usado y versión del
 modelo. No ejecuta acciones ni calibra límites de protección.
+
+## Herramientas de consulta y predicción
+
+`predictive_maintenance.tools` expone dos funciones acotadas que pueden
+registrarse en una capa de agente:
+
+- `query_telemetry_history(telemetry_path, asset_id, start_utc, end_utc, limit)`
+  lee solo `telemetry.jsonl`, incluye los límites temporales, ordena las muestras
+  por timestamp y comunica si el máximo de resultados truncó la consulta.
+- `predict_asset_risk(telemetry_path, artifact_path, asset_id, as_of_utc)`
+  obtiene del historial la ventana exacta requerida por el artefacto y llama a
+  `PredictionService`. Rechaza ventanas incompletas, muestras de distintas
+  ejecuciones/perfiles y timestamps que no sigan la cadencia fija del modelo.
+
+Las fechas de entrada deben ser ISO 8601 con zona UTC. La consulta devuelve
+hasta 100 registros por defecto y permite configurar un máximo de 1000; si
+supera el límite, devuelve las muestras más recientes e informa del truncamiento.
+Archivos ausentes, JSONL dañado, campos inválidos y entradas fuera de contrato
+generan errores explícitos, nunca una respuesta parcial que oculte el problema.
+La salida de predicción incluye archivo de origen, ejecución, perfil, intervalo
+consultado, versiones del artefacto/modelo y SHA-256 del artefacto. El modelo
+actual espera cadencia fija de 1 Hz; la cadencia variable del NB no se admite en
+inferencia hasta que exista un preprocesador entrenado y validado para ese
+calendario. El entrenamiento también rechaza ejecuciones cuya separación
+temporal no coincida con `sampling_period_s`.
+
+Ejemplo de uso local:
+
+```python
+from predictive_maintenance.tools import predict_asset_risk, query_telemetry_history
+
+history = query_telemetry_history(
+    "artifacts/data/telemetry.jsonl",
+    "asset-001",
+    "2026-01-01T00:00:00Z",
+    "2026-01-01T00:05:00Z",
+    limit=100,
+)
+prediction = predict_asset_risk(
+    "artifacts/data/telemetry.jsonl",
+    "artifacts/model/prediction_model.joblib",
+    "asset-001",
+    "2026-01-01T00:05:00Z",
+)
+```
+
+Los artefactos `joblib` deben proceder de una fuente de confianza. Estas
+funciones no modifican el historial ni ejecutan acciones de mantenimiento.
 La incidencia
 [#3 — Refinar ventanas y evaluación sintética Freesun/NB con supuestos trazables](https://github.com/ivanloki00/predictive-maintenance-agent-simulated-electric-ecosystem/issues/3)
 debe permanecer abierta hasta completar los criterios de aceptación restantes

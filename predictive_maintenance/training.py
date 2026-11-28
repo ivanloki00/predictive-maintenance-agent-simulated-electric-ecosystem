@@ -76,6 +76,7 @@ class SequentialTrainingConfig:
     seed: int = 42
     window_size_s: float = 30
     forecast_horizon_s: float = 120
+    sampling_period_s: float = 1.0
     hidden_layer_sizes: tuple[int, ...] = (32, 16)
     max_iter: int = 300
     early_stopping: bool = True
@@ -88,6 +89,7 @@ class SequentialTrainingConfig:
         for name, value in (
             ("window_size_s", self.window_size_s),
             ("forecast_horizon_s", self.forecast_horizon_s),
+            ("sampling_period_s", self.sampling_period_s),
             ("validation_fraction", self.validation_fraction),
             ("event_cooldown_s", self.event_cooldown_s),
         ):
@@ -97,6 +99,14 @@ class SequentialTrainingConfig:
                 raise ValueError(f"{name} must be finite and greater than zero")
         if not 0 < self.validation_fraction < 1:
             raise ValueError("validation_fraction must be in (0, 1)")
+        if not math.isclose(
+            self.window_size_s / self.sampling_period_s,
+            round(self.window_size_s / self.sampling_period_s),
+            abs_tol=1e-9,
+        ):
+            raise ValueError(
+                "window_size_s must be divisible by sampling_period_s"
+            )
         if (
             isinstance(self.max_iter, bool)
             or not isinstance(self.max_iter, int)
@@ -211,6 +221,18 @@ def build_window_records(
             samples,
             key=lambda item: _parse_timestamp(item["timestamp"]),
         )
+        timestamps = [_parse_timestamp(sample["timestamp"]) for sample in samples]
+        if any(
+            not math.isclose(
+                (later - earlier).total_seconds(),
+                config.sampling_period_s,
+                abs_tol=1e-6,
+            )
+            for earlier, later in zip(timestamps, timestamps[1:])
+        ):
+            raise ValueError(
+                f"run {run_id} does not match the configured fixed sampling cadence"
+            )
         profile = samples[0].get("profile")
         if not isinstance(profile, str):
             raise ValueError("sample profile is required")
@@ -228,7 +250,9 @@ def build_window_records(
                 continue
             flat: list[float] = []
             last_values: dict[str, float] = {}
-            desired_steps = int(math.ceil(config.window_size_s)) + 1
+            desired_steps = (
+                int(math.ceil(config.window_size_s / config.sampling_period_s)) + 1
+            )
             padding_steps = max(0, desired_steps - len(window))
             flat.extend([0.0] * (padding_steps * len(DEFAULT_FEATURE_FIELDS)))
             for window_sample in window:
@@ -671,6 +695,7 @@ def export_prediction_artifact(
         "threshold": threshold,
         "window_size_s": config.window_size_s,
         "forecast_horizon_s": config.forecast_horizon_s,
+        "sampling_period_s": config.sampling_period_s,
         "feature_fields": list(DEFAULT_FEATURE_FIELDS),
         "synthetic_unvalidated": True,
     }
@@ -694,7 +719,10 @@ def export_prediction_artifact(
         "artifact": artifact.to_dict(),
         "input": {
             "type": "array",
-            "item_count": math.ceil(config.window_size_s) + 1,
+            "item_count": (
+                math.ceil(config.window_size_s / config.sampling_period_s) + 1
+            ),
+            "sampling_period_s": config.sampling_period_s,
             "sample_fields": {
                 "timestamp": "timezone-aware ISO 8601 UTC",
                 "observables": {
@@ -762,22 +790,26 @@ class PredictionService:
             )
         self._path = path
         self._package = package
+        self._artifact_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
 
     @property
     def metadata(self) -> dict[str, object]:
-        return {
+        metadata = {
             key: (
                 list(value) if isinstance(value, tuple) else value
             )
             for key, value in self._package.items()
             if key != "pipeline"
         }
+        metadata["artifact_sha256"] = self._artifact_sha256
+        return metadata
 
     def predict(self, samples: Sequence[Mapping[str, object]]) -> PredictionResult:
         if not isinstance(samples, Sequence) or isinstance(samples, (str, bytes)):
             raise InvalidPredictionInput("samples must be a sequence")
         window_size_s = float(self._package["window_size_s"])
-        expected_count = math.ceil(window_size_s) + 1
+        expected_interval = float(self._package.get("sampling_period_s", 1.0))
+        expected_count = math.ceil(window_size_s / expected_interval) + 1
         if len(samples) != expected_count:
             raise InvalidPredictionInput(
                 f"exactly {expected_count} timestamped samples are required"
@@ -816,7 +848,7 @@ class PredictionService:
                 value = observables.get(field)
                 if field in {"ev_session_active", "thermal_derating_active"}:
                     if value is None:
-                        numeric = 0.0
+                        numeric = last_values.get(field, 0.0)
                     elif not isinstance(value, bool):
                         raise InvalidPredictionInput(
                             f"sample {index} field {field} must be boolean"
@@ -825,7 +857,7 @@ class PredictionService:
                         numeric = 1.0 if value else 0.0
                 else:
                     if value is None:
-                        numeric = 0.0
+                        numeric = last_values.get(field, 0.0)
                     elif (
                         isinstance(value, bool)
                         or not isinstance(value, (int, float))
@@ -840,9 +872,20 @@ class PredictionService:
                 flat.append(numeric)
 
         elapsed = (timestamps[-1] - timestamps[0]).total_seconds()
-        if elapsed > window_size_s + 1:
+        if not math.isclose(elapsed, window_size_s, abs_tol=1e-6):
             raise InvalidPredictionInput(
-                "samples exceed the configured window duration"
+                "samples must exactly cover the configured window duration"
+            )
+        if any(
+            not math.isclose(
+                (later - earlier).total_seconds(),
+                expected_interval,
+                abs_tol=1e-6,
+            )
+            for earlier, later in zip(timestamps, timestamps[1:])
+        ):
+            raise InvalidPredictionInput(
+                "sample timestamps do not match the model's fixed cadence"
             )
         array = np.asarray([flat], dtype=float)
         score = float(
