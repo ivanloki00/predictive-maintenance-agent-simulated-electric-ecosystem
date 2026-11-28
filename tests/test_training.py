@@ -1,5 +1,8 @@
 import unittest
 import uuid
+import tempfile
+from pathlib import Path
+import json
 from datetime import datetime, timedelta, timezone
 
 from predictive_maintenance.simulator import (
@@ -8,8 +11,12 @@ from predictive_maintenance.simulator import (
     generate_dataset,
 )
 from predictive_maintenance.training import (
+    InvalidPredictionInput,
+    PredictionArtifactError,
+    PredictionService,
     SequentialTrainingConfig,
     build_window_records,
+    export_prediction_artifact,
     train_sequential_model,
 )
 from predictive_maintenance.windowing import DatasetPartition
@@ -152,6 +159,86 @@ class SequentialTrainingTests(unittest.TestCase):
             curve = report.test_curves[curve_name]
             self.assertTrue(curve["pr_recall"])
             self.assertTrue(curve["roc_tpr"])
+
+    def test_exports_versioned_artifact_and_runs_known_synthetic_case(self):
+        dataset = training_dataset()
+        config = SequentialTrainingConfig(
+            seed=7,
+            window_size_s=30,
+            forecast_horizon_s=30,
+            hidden_layer_sizes=(16,),
+            max_iter=40,
+        )
+        with tempfile.TemporaryDirectory() as output:
+            artifact = export_prediction_artifact(dataset, config, output)
+            self.assertTrue(Path(artifact.artifact_path).is_file())
+            self.assertEqual(artifact.artifact_version, "1.0.0")
+            self.assertTrue(artifact.synthetic_unvalidated)
+            self.assertEqual(len(artifact.artifact_sha256), 64)
+            schema_path = Path(output) / "prediction_schema.json"
+            self.assertTrue(schema_path.is_file())
+            schema = json.loads(schema_path.read_text(encoding="utf-8"))
+            self.assertEqual(schema["input"]["item_count"], 31)
+            self.assertTrue(schema["output"]["synthetic_unvalidated"])
+
+            manifest_runs = {
+                run["run_id"]: run["eval_group"]
+                for run in dataset.manifest["runs"]
+            }
+            test_run_id = next(
+                run_id
+                for run_id, partition in manifest_runs.items()
+                if partition == "test"
+            )
+            samples = [
+                sample
+                for sample in dataset.telemetry
+                if sample["run_id"] == test_run_id
+            ][:31]
+            service = PredictionService(artifact.artifact_path)
+            result = service.predict(samples)
+            self.assertGreaterEqual(result.score, 0)
+            self.assertLessEqual(result.score, 1)
+            self.assertIn(result.predicted_class, (0, 1))
+            self.assertEqual(result.forecast_horizon_s, 30)
+            self.assertTrue(result.synthetic_unvalidated)
+
+    def test_missing_artifact_and_invalid_input_raise_explicit_errors(self):
+        with tempfile.TemporaryDirectory() as output:
+            with self.assertRaises(PredictionArtifactError):
+                PredictionService(Path(output) / "missing.joblib")
+
+        dataset = training_dataset()
+        with tempfile.TemporaryDirectory() as output:
+            artifact = export_prediction_artifact(
+                dataset,
+                SequentialTrainingConfig(
+                    seed=7,
+                    window_size_s=30,
+                    forecast_horizon_s=30,
+                    hidden_layer_sizes=(16,),
+                    max_iter=40,
+                ),
+                output,
+            )
+            service = PredictionService(artifact.artifact_path)
+            with self.assertRaises(InvalidPredictionInput):
+                service.predict([])
+            bad = [
+                sample
+                for sample in dataset.telemetry
+                if sample["run_id"]
+                == dataset.manifest["runs"][0]["run_id"]
+            ][:31]
+            bad[0] = {
+                **bad[0],
+                "observables": {
+                    **bad[0]["observables"],
+                    "env_temp_c": float("nan"),
+                },
+            }
+            with self.assertRaises(InvalidPredictionInput):
+                service.predict(bad)
 
 
 if __name__ == "__main__":

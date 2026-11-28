@@ -16,7 +16,11 @@ from .simulator import (
     generate_dataset,
     write_dataset,
 )
-from .training import SequentialTrainingConfig, train_sequential_model
+from .training import (
+    SequentialTrainingConfig,
+    export_prediction_artifact,
+    train_sequential_model,
+)
 
 
 def build_training_runs(seed: int) -> list[SyntheticRunConfig]:
@@ -78,21 +82,26 @@ def run_training(output_dir: Path, seed: int) -> dict[str, object]:
         event_cooldown_s=30,
     )
     report = train_sequential_model(dataset, config)
+    artifact = export_prediction_artifact(dataset, config, output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     write_dataset(dataset, output_dir)
+    payload = {
+        **asdict(report),
+        "prediction_artifact": artifact.to_dict(),
+    }
 
     report_path = output_dir / "training_report.json"
     temporary = report_path.with_suffix(".json.tmp")
     try:
         with temporary.open("w", encoding="utf-8", newline="\n") as stream:
-            json.dump(asdict(report), stream, ensure_ascii=False, allow_nan=False, indent=2)
+            json.dump(payload, stream, ensure_ascii=False, allow_nan=False, indent=2)
             stream.write("\n")
         temporary.replace(report_path)
     except OSError:
         if temporary.exists():
             temporary.unlink()
         raise
-    return asdict(report)
+    return payload
 
 
 def main() -> None:

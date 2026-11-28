@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
+import hashlib
 import math
+from pathlib import Path
 from typing import Mapping, Sequence
 
 import numpy as np
+import joblib
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     average_precision_score,
@@ -44,6 +47,28 @@ DEFAULT_FEATURE_FIELDS = (
     "thdi_pct",
     "thermal_derating_active",
 )
+
+
+@dataclass(frozen=True)
+class PredictionResult:
+    artifact_version: str
+    model_version: str
+    forecast_horizon_s: float
+    score: float
+    predicted_class: int
+    threshold: float
+    synthetic_unvalidated: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "artifact_version": self.artifact_version,
+            "model_version": self.model_version,
+            "forecast_horizon_s": self.forecast_horizon_s,
+            "score": self.score,
+            "predicted_class": self.predicted_class,
+            "threshold": self.threshold,
+            "synthetic_unvalidated": self.synthetic_unvalidated,
+        }
 
 
 @dataclass(frozen=True)
@@ -547,3 +572,289 @@ def train_sequential_model(
         },
         test_curves=test_curves,
     )
+
+
+class PredictionArtifactError(RuntimeError):
+    """Raised when an exported prediction artifact is missing or invalid."""
+
+
+class InvalidPredictionInput(ValueError):
+    """Raised when inference input does not satisfy the v1 prediction schema."""
+
+
+@dataclass(frozen=True)
+class PredictionArtifact:
+    artifact_version: str
+    model_version: str
+    artifact_path: str
+    artifact_sha256: str
+    window_size_s: float
+    forecast_horizon_s: float
+    threshold: float
+    feature_fields: tuple[str, ...]
+    synthetic_unvalidated: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "artifact_version": self.artifact_version,
+            "model_version": self.model_version,
+            "artifact_path": self.artifact_path,
+            "artifact_sha256": self.artifact_sha256,
+            "window_size_s": self.window_size_s,
+            "forecast_horizon_s": self.forecast_horizon_s,
+            "threshold": self.threshold,
+            "feature_fields": list(self.feature_fields),
+            "synthetic_unvalidated": self.synthetic_unvalidated,
+        }
+
+
+def export_prediction_artifact(
+    dataset: SyntheticDataset,
+    config: SequentialTrainingConfig,
+    output_dir: str | Path,
+    *,
+    artifact_version: str = "1.0.0",
+) -> PredictionArtifact:
+    """Train once, export the pipeline, threshold, and versioned metadata."""
+    records = build_window_records(dataset, config)
+    train = [record for record in records if record.partition == DatasetPartition.TRAIN]
+    validation = [
+        record for record in records if record.partition == DatasetPartition.VALIDATION
+    ]
+    if not train or not validation:
+        raise ValueError("train and validation partitions must contain windows")
+
+    x_train, y_train = _arrays(train)
+    x_validation, y_validation = _arrays(validation)
+    unique, counts = np.unique(y_train, return_counts=True)
+    if len(unique) < 2:
+        raise ValueError("training partition must contain both classes")
+    class_weights = {
+        int(label): len(y_train) / (len(unique) * count)
+        for label, count in zip(unique, counts)
+    }
+    train_weights = np.asarray(
+        [class_weights[int(label)] for label in y_train],
+        dtype=float,
+    )
+    pipeline = Pipeline(
+        [
+            ("scale", StandardScaler()),
+            (
+                "mlp",
+                MLPClassifier(
+                    hidden_layer_sizes=config.hidden_layer_sizes,
+                    activation="relu",
+                    solver="adam",
+                    alpha=1e-3,
+                    batch_size=32,
+                    learning_rate_init=1e-3,
+                    max_iter=config.max_iter,
+                    early_stopping=config.early_stopping,
+                    validation_fraction=config.validation_fraction,
+                    random_state=config.seed,
+                ),
+            ),
+        ]
+    )
+    pipeline.fit(x_train, y_train, mlp__sample_weight=train_weights)
+    validation_scores = pipeline.predict_proba(x_validation)[:, 1]
+    threshold = choose_threshold(y_validation, validation_scores)
+
+    target = Path(output_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    artifact_path = target / "prediction_model.joblib"
+    package = {
+        "artifact_version": artifact_version,
+        "model_version": "synthetic-mlp-v1",
+        "pipeline": pipeline,
+        "threshold": threshold,
+        "window_size_s": config.window_size_s,
+        "forecast_horizon_s": config.forecast_horizon_s,
+        "feature_fields": list(DEFAULT_FEATURE_FIELDS),
+        "synthetic_unvalidated": True,
+    }
+    temporary = artifact_path.with_suffix(".joblib.tmp")
+    joblib.dump(package, temporary)
+    temporary.replace(artifact_path)
+    digest = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
+    artifact = PredictionArtifact(
+        artifact_version=artifact_version,
+        model_version="synthetic-mlp-v1",
+        artifact_path=str(artifact_path),
+        artifact_sha256=digest,
+        window_size_s=config.window_size_s,
+        forecast_horizon_s=config.forecast_horizon_s,
+        threshold=threshold,
+        feature_fields=tuple(DEFAULT_FEATURE_FIELDS),
+        synthetic_unvalidated=True,
+    )
+    schema_path = target / "prediction_schema.json"
+    schema = {
+        "artifact": artifact.to_dict(),
+        "input": {
+            "type": "array",
+            "item_count": math.ceil(config.window_size_s) + 1,
+            "sample_fields": {
+                "timestamp": "timezone-aware ISO 8601 UTC",
+                "observables": {
+                    field: (
+                        "boolean or null"
+                        if field in {"ev_session_active", "thermal_derating_active"}
+                        else "finite number or null"
+                    )
+                    for field in DEFAULT_FEATURE_FIELDS
+                },
+            },
+        },
+        "output": {
+            "artifact_version": "string",
+            "model_version": "string",
+            "forecast_horizon_s": "number",
+            "score": "number in [0, 1]",
+            "predicted_class": "0 or 1",
+            "threshold": "number in [0, 1]",
+            "synthetic_unvalidated": True,
+        },
+        "limitations": [
+            "synthetic_unvalidated",
+            "not a real equipment protection limit",
+            "future horizon is not a field-validated RUL estimate",
+        ],
+    }
+    temporary_schema = schema_path.with_suffix(".json.tmp")
+    with temporary_schema.open("w", encoding="utf-8", newline="\n") as stream:
+        import json
+        json.dump(schema, stream, ensure_ascii=False, allow_nan=False, indent=2)
+        stream.write("\n")
+    temporary_schema.replace(schema_path)
+    return artifact
+
+
+class PredictionService:
+    """Load a versioned artifact and expose strict synthetic-only inference."""
+
+    def __init__(self, artifact_path: str | Path) -> None:
+        path = Path(artifact_path)
+        if not path.is_file():
+            raise PredictionArtifactError(f"prediction artifact not found: {path}")
+        try:
+            package = joblib.load(path)
+        except Exception as exc:
+            raise PredictionArtifactError(f"unable to load prediction artifact: {exc}") from exc
+        required = {
+            "artifact_version",
+            "model_version",
+            "pipeline",
+            "threshold",
+            "window_size_s",
+            "forecast_horizon_s",
+            "feature_fields",
+            "synthetic_unvalidated",
+        }
+        if not isinstance(package, dict) or not required.issubset(package):
+            raise PredictionArtifactError("prediction artifact has an invalid package schema")
+        if not isinstance(package["pipeline"], Pipeline):
+            raise PredictionArtifactError("prediction artifact pipeline has an invalid type")
+        if package["synthetic_unvalidated"] is not True:
+            raise PredictionArtifactError(
+                "prediction artifact must explicitly remain synthetic_unvalidated"
+            )
+        self._path = path
+        self._package = package
+
+    @property
+    def metadata(self) -> dict[str, object]:
+        return {
+            key: (
+                list(value) if isinstance(value, tuple) else value
+            )
+            for key, value in self._package.items()
+            if key != "pipeline"
+        }
+
+    def predict(self, samples: Sequence[Mapping[str, object]]) -> PredictionResult:
+        if not isinstance(samples, Sequence) or isinstance(samples, (str, bytes)):
+            raise InvalidPredictionInput("samples must be a sequence")
+        window_size_s = float(self._package["window_size_s"])
+        expected_count = math.ceil(window_size_s) + 1
+        if len(samples) != expected_count:
+            raise InvalidPredictionInput(
+                f"exactly {expected_count} timestamped samples are required"
+            )
+
+        timestamps: list[datetime] = []
+        flat: list[float] = []
+        last_values: dict[str, float] = {}
+        for index, sample in enumerate(samples):
+            if not isinstance(sample, Mapping):
+                raise InvalidPredictionInput(f"sample {index} must be an object")
+            timestamp = sample.get("timestamp")
+            observables = sample.get("observables")
+            if not isinstance(timestamp, str):
+                raise InvalidPredictionInput(f"sample {index} timestamp is required")
+            try:
+                parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise InvalidPredictionInput(
+                    f"sample {index} timestamp is invalid ISO 8601"
+                ) from exc
+            if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+                raise InvalidPredictionInput(
+                    f"sample {index} timestamp must be timezone-aware UTC"
+                )
+            if timestamps and parsed <= timestamps[-1]:
+                raise InvalidPredictionInput(
+                    "sample timestamps must be strictly increasing"
+                )
+            timestamps.append(parsed)
+            if not isinstance(observables, Mapping):
+                raise InvalidPredictionInput(
+                    f"sample {index} observables must be an object"
+                )
+            for field in tuple(self._package["feature_fields"]):
+                value = observables.get(field)
+                if field in {"ev_session_active", "thermal_derating_active"}:
+                    if value is None:
+                        numeric = 0.0
+                    elif not isinstance(value, bool):
+                        raise InvalidPredictionInput(
+                            f"sample {index} field {field} must be boolean"
+                        )
+                    else:
+                        numeric = 1.0 if value else 0.0
+                else:
+                    if value is None:
+                        numeric = 0.0
+                    elif (
+                        isinstance(value, bool)
+                        or not isinstance(value, (int, float))
+                        or not math.isfinite(value)
+                    ):
+                        raise InvalidPredictionInput(
+                            f"sample {index} field {field} must be finite"
+                        )
+                    else:
+                        numeric = float(value)
+                last_values[field] = numeric
+                flat.append(numeric)
+
+        elapsed = (timestamps[-1] - timestamps[0]).total_seconds()
+        if elapsed > window_size_s + 1:
+            raise InvalidPredictionInput(
+                "samples exceed the configured window duration"
+            )
+        array = np.asarray([flat], dtype=float)
+        score = float(
+            self._package["pipeline"].predict_proba(array)[0, 1]
+        )
+        threshold = float(self._package["threshold"])
+        return PredictionResult(
+            artifact_version=str(self._package["artifact_version"]),
+            model_version=str(self._package["model_version"]),
+            forecast_horizon_s=float(self._package["forecast_horizon_s"]),
+            score=score,
+            predicted_class=int(score >= threshold),
+            threshold=threshold,
+            synthetic_unvalidated=True,
+        )

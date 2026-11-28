@@ -139,6 +139,21 @@ python -m predictive_maintenance.training_demo --output artifacts/model-training
 La demo escribe el dataset y `training_report.json`; los artefactos se consideran
 sintéticos y no validados. El [notebook de evaluación](../notebooks/model_training_evaluation.ipynb)
 reproduce gráficos comparativos y explica los límites del ajuste.
+
+## Interfaz de predicción exportada
+
+`export_prediction_artifact()` crea:
+
+- `prediction_model.joblib`: pipeline versionado con escalado y MLP.
+- `prediction_schema.json`: número de muestras, campos permitidos, salida y
+  restricciones sintéticas.
+- `artifact_sha256`: huella reproducible del archivo empaquetado.
+
+`PredictionService.predict(samples)` valida el horizonte temporal, los campos,
+los tipos y la ausencia del artefacto. Los valores `null` representan señales
+que no aplican al perfil; no se admite `NaN`, infinitos ni timestamps no UTC.
+La interfaz devuelve un score, clase predicha, umbral usado y versión del
+modelo. No ejecuta acciones ni calibra límites de protección.
 La incidencia
 [#3 — Refinar ventanas y evaluación sintética Freesun/NB con supuestos trazables](https://github.com/ivanloki00/predictive-maintenance-agent-simulated-electric-ecosystem/issues/3)
 debe permanecer abierta hasta completar los criterios de aceptación restantes
