@@ -15,6 +15,11 @@ presentará recomendaciones trazables sujetas a una política de seguridad.
   [decisiones de implementación](docs/phase-2-implementation-notes.md), además
   del [esquema de telemetría v1.0](docs/phase-2-versioned-telemetry-schema.md)
   y la [especificación de ventanas y evaluación](docs/phase-2-windowing-and-evaluation.md).
+- **Fase 3 — entrenamiento secuencial:** disponible. El paquete genera ventanas
+  causales y compara un MLP con una regresión logística baseline. El script
+  `python -m predictive_maintenance.training_demo --output <directorio> --seed 42`
+  escribe telemetría, etiquetas, particiones y métricas. El notebook ejecutado
+  está en [notebooks/model_training_evaluation.ipynb](notebooks/model_training_evaluation.ipynb).
 - **Demo/revisión objetivo:** 15 de enero de 2027.
 
 La estimación supone unas 8–10 horas de trabajo individual por semana desde el

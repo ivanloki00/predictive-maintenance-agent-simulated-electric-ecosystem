@@ -115,6 +115,30 @@ al llamar directamente a las funciones de simulación y ventana.
 
 El diseño y sus criterios completos siguen en
 [phase-2-windowing-and-evaluation.md](phase-2-windowing-and-evaluation.md).
+
+## Entrenamiento especializado inicial
+
+El módulo `predictive_maintenance.training` construye ventanas causales de
+30 segundos y elimina el cruce entre particiones, activos y ejecuciones. El
+modelo secuencial disponible es una MLP sobre la secuencia de observables
+aplanada y normalizada con parámetros ajustados solo sobre train. Se compara
+con una regresión logística sobre las mismas ventanas.
+
+El entrenamiento usa pesos inversamente proporcionales a la frecuencia de clase,
+selecciona el umbral con validación y evalúa test una sola vez. El informe incluye
+clases positivas/negativas, balanced accuracy, precision/recall, PR-AUC, ROC-AUC,
+Brier score, matriz de confusión, curvas de pérdida y accuracy de validación,
+resultados por perfil y métricas de eventos.
+
+Ejecutar:
+
+```powershell
+python -m predictive_maintenance.training_demo --output artifacts/model-training --seed 42
+```
+
+La demo escribe el dataset y `training_report.json`; los artefactos se consideran
+sintéticos y no validados. El [notebook de evaluación](../notebooks/model_training_evaluation.ipynb)
+reproduce gráficos comparativos y explica los límites del ajuste.
 La incidencia
 [#3 — Refinar ventanas y evaluación sintética Freesun/NB con supuestos trazables](https://github.com/ivanloki00/predictive-maintenance-agent-simulated-electric-ecosystem/issues/3)
 debe permanecer abierta hasta completar los criterios de aceptación restantes

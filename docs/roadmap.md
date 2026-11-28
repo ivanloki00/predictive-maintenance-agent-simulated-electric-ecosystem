@@ -36,6 +36,10 @@ El orden de implementación será deliberadamente más acotado. Consulta las
 4. Establecer primero un baseline sencillo inspirado en la física; probar LSTM
    después. Añadir PINN, atención u otras arquitecturas solo si los datos y la
    mejora observada justifican su complejidad.
+   Para el primer modelo especializado disponible, entrenar una MLP sobre
+   ventanas aplanadas y comparar con logística; documentar learning curves,
+   desbalance, métricas PR/ROC, matriz de confusión y test reservado en el
+   notebook ejecutable de entrenamiento.
 5. Implementar de forma determinista y acotada la selección de régimen y ventana.
    Los agentes investigan eventos detectados; no controlan el muestreo rápido
    ni las protecciones.
